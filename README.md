@@ -2,7 +2,9 @@
 
 A standalone, lightweight, **driverless** Python terminal monitor for **NHS UPS (Nobreak)** units (Sinusoidal, Line-Interactive, and Online series) connected via USB CDC-ACM (`/dev/ttyACM*`) on Linux and Raspberry Pi.
 
-This tool communicates directly with the UPS using the **NHS 3.0 Serial Protocol**—eliminating the need to install or configure the Network UPS Tools (`nut`) daemon or proprietary vendor software—while featuring automatic **USB hotplug reconnection** and a real-time **ANSI bar-graph TUI dashboard**.
+This tool communicates directly with the UPS using the **NHS 3.0 Serial Protocol**—eliminating the need to install or configure the Network UPS Tools (`nut`) daemon or proprietary vendor software—while featuring automatic **USB hotplug reconnection**, a real-time **ANSI bar-graph TUI dashboard** and a **Raspberry Pi system panel** (network, temperature, memory, power and USB port map).
+
+![NHS UPS monitor](image/nhs_tela_test-USB3-ON.png)
 
 ---
 
@@ -12,7 +14,41 @@ This tool communicates directly with the UPS using the **NHS 3.0 Serial Protocol
 - **USB Hotplug & Auto-Reconnect:** Safely handles cable disconnections and reconnections without crashing.
 - **Auto-Detection of 90+ NHS Models:** Identifies the UPS hardware model code (`HWINFO 0x83`), serial number, firmware/hardware revisions, and loads factory power ratings (`VA`, `Watts`, `Power Factor`, `Inverter Efficiency`, and `Battery Bank` configuration).
 - **Calibrated Electrical & Runtime Metrics:** Computes battery bank voltage, charge percentage (`10.8V–13.2V` per 12V unit scale), real inverter discharge current, and remaining battery runtime using factory calibration curves and Peukert's law.
-- **Terminal Bar-Graph TUI & Raspberry Pi USB Port Diagram:** Displays real-time vertical bar graphs for Battery Charge, Battery Voltage, Input VAC, Output VAC, and Load %, plus a physical USB port diagram highlighting which port the UPS is plugged into on a **Raspberry Pi 3 Model B+**.
+- **Terminal Bar-Graph TUI:** Real-time vertical bar graphs for Battery Charge, Battery Voltage, Input VAC, Output VAC, and Load %.
+
+### Raspberry Pi system panel
+
+Shown below the UPS dashboard:
+
+- **Automatic board identification:** `get_board_model()` reads `/proc/device-tree/model` (falling back to `/sys/firmware/devicetree/base/model`, then DMI on x86) and shows the exact board in **orange** (e.g. `RASPBERRY PI 3 MODEL B PLUS REV 1.3`, Raspberry Pi 4, Raspberry Pi 5...). `RASPBERRY PI 3 MODEL B+` is used only as a fallback.
+- **Wired network detection:** the first wired interface (`eth*` / `en*`, preferring the one with link) is detected automatically and shown inside the **LAN Ethernet** box (`1-1.1.1`):
+  - **Link up:** blue box, `[ONLINE]` in green, **IPv4 address** in bright white and the **link speed** (`100 Mbps`, `1 Gbps`...) read from `/sys/class/net/<iface>/speed`.
+  - **No link / cable unplugged:** the whole box turns **red** with `[OFFLINE]`.
+- **Physical USB port diagram:** blue port boxes showing where the UPS is plugged in. The port holding the UPS shows **`Connected`** in green; the other ports show **`Disconnected`** in orange.
+- **SoC temperature:** read from the thermal zone (cyan, yellow from 70 °C, red from 80 °C).
+- **RAM usage:** percentage bar plus used/total in MB.
+- **Estimated power draw:** Raspberry Pi supply current (see note below).
+- **Aligned layout:** all rows are padded by visible width (ANSI codes ignored, wide glyphs such as `⚡` counted as two columns) so the borders stay aligned.
+
+> **Note on the `Pwr` reading:** the Raspberry Pi 3 B+ has no current sensor, so the value is an **estimate** interpolated from the CPU load between a typical idle current (`PI_IDLE_MA = 459`) and full load (`PI_FULL_MA = 1130`). Adjust these constants at the top of the script to calibrate it.
+
+---
+
+## Screenshots
+
+The monitor highlights, in green, the Raspberry Pi USB port where the UPS is plugged in (`Connected`); the other ports show `Disconnected` in orange.
+
+| UPS on USB port 1 | UPS on USB port 2 |
+|:---:|:---:|
+| ![USB1](image/nhs_tela_test-USB1-ON.png) | ![USB2](image/nhs_tela_test-USB2-ON.png) |
+
+| UPS on USB port 3 | UPS on USB port 4 |
+|:---:|:---:|
+| ![USB3](image/nhs_tela_test-USB3-ON.png) | ![USB4](image/nhs_tela_test-USB4-ON.png) |
+
+| UPS disconnected |
+|:---:|
+| ![OFF](image/nhs_tela_test-OFF.png) |
 
 ---
 
@@ -21,6 +57,7 @@ This tool communicates directly with the UPS using the **NHS 3.0 Serial Protocol
 - **OS:** Linux (Raspberry Pi OS, Debian, Ubuntu, etc.)
 - **Python:** Python 3.7 or higher
 - **Dependency:** `pyserial`
+- **Terminal:** a terminal with ANSI colors (256-color support recommended for the orange title) and a window of at least **95 columns**.
 
 Install `pyserial` via `apt` or `pip`:
 
@@ -111,6 +148,41 @@ python3 nhs_hotplug_usb_nodrive.py
 ```
 
 Press `Ctrl+C` at any time to cleanly send stop-stream commands to the UPS and exit.
+
+---
+
+## Configuration
+
+Constants at the top of `nhs_hotplug_usb_nodrive.py`:
+
+| Constant | Default | Description |
+|---|---|---|
+| `BAUD` | `2400` | Serial speed of the NHS protocol |
+| `ETH_IFACE` | `eth0` | Fallback network interface when no `eth*` / `en*` is found |
+| `PI_IDLE_MA` | `459` | Typical Raspberry Pi 3 B+ idle current (mA) used by the power estimate |
+| `PI_FULL_MA` | `1130` | Typical current (mA) with all 4 cores at 100% |
+
+---
+
+## Limitations
+
+- The USB port diagram and its port paths (`1-1.1.2`, `1-1.1.3`, `1-1.3`, `1-1.2`, LAN on `1-1.1.1`) match the **Raspberry Pi 3 Model B+**. On other boards the board name is detected correctly, but the diagram still uses the Pi 3 B+ layout.
+- The `Pwr` value is an estimate, not a measurement.
+
+---
+
+## Changelog
+
+### 1.1.0 — 2026-12-02
+- Added the Raspberry Pi system panel: board model, LAN status/IP/speed, SoC temperature, RAM usage and estimated power draw.
+- Added `get_board_model()` with device-tree, `/sys/firmware` and DMI detection.
+- Added automatic wired interface detection (`eth*` / `en*`) with blue/red LAN box and `[ONLINE]` / `[OFFLINE]` status.
+- USB ports now show `Connected` (green) / `Disconnected` (orange) with blue borders.
+- Fixed dashboard column widths that pushed the right borders out of alignment.
+- Footer now reads `Press Ctrl+C to exit | Hotplug USB Serial NHS NO Drive`.
+
+### 1.0.0 — 2026-11-29
+- Initial release: driverless NHS 3.0 serial monitor with hotplug reconnection and bar-graph TUI.
 
 ---
 
