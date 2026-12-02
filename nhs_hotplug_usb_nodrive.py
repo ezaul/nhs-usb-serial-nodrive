@@ -3,12 +3,12 @@
 """
 ================================================================================
 File:        nhs_hotplug_usb_nodrive.py
-Version:     1.0.0
+Version:     1.1.0
 Author:      Ezaul Zillmer
 Contact:     ezaulzillmer@gmail.com
 Repository:  https://github.com/ezaul/nhs-usb-serial-nodrive
 Created:     2026-11-29
-Modified:    2026-11-29
+Modified:    2026-12-02
 License:     MIT License
 
 Description:
@@ -25,6 +25,8 @@ Description:
         runtime estimation.
       - Visual vertical bar-graph TUI dashboard and physical USB port mapping
         diagram for Raspberry Pi 3 Model B+.
+      - Raspberry Pi system panel: board model/revision, LAN status (IP, link
+        speed), SoC temperature, RAM usage and estimated power draw.
 
 Credits & Protocol Reference:
     Protocol reverse-engineering, model table, and electrical formulas adapted
@@ -68,10 +70,19 @@ import time
 import os
 import glob
 import math
+import re
+import socket
+import unicodedata
 from datetime import datetime
 
 PORTS_TO_TRY = ['/dev/nobreak_nhs', '/dev/ttyACM0', '/dev/ttyACM1']
 BAUD = 2400
+ETH_IFACE = 'eth0'
+
+# Raspberry Pi 3 B+ typical supply current (mA): idle and 4 cores at 100% load.
+# The Pi has no current sensor, so the power reading is an estimate from CPU load.
+PI_IDLE_MA = 459
+PI_FULL_MA = 1130
 
 # Official NHS 3.0 Protocol Commands (from nhs_ser.c)
 CMD_STOP_SHORT  = bytes([0xFF, 0x09, 0x53, 0x01, 0x00, 0x00, 0x00, 0x5D, 0xFE])
@@ -85,6 +96,11 @@ GREEN  = "\033[1;32m"
 RED    = "\033[1;31m"
 YELLOW = "\033[1;33m"
 GRAY   = "\033[90m"
+BLUE   = "\033[1;34m"
+CYAN   = "\033[1;36m"
+WHITE  = "\033[0;37m"
+ORANGE = "\033[38;5;208m"
+BWHITE = "\033[1;97m"
 RESET  = "\033[0m"
 
 # Official NHS Model Table (upscode: (desc, VA, watts, eff_inv, ah, runtime_hi, runtime_lo, bat_series))
@@ -202,20 +218,24 @@ NHS_MODELS = {
 def clear_screen():
     print("\033[H\033[J", end="")
 
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
 def strip_ansi(text):
-    for code in (GREEN, RED, YELLOW, GRAY, RESET):
-        text = text.replace(code, "")
-    return text
+    return ANSI_RE.sub("", text)
+
+def vis_width(text):
+    """Visible width in terminal columns (ANSI removed, wide glyphs like the bolt count as 2)."""
+    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1
+               for c in strip_ansi(text))
 
 def pad_right(text, width):
-    vis_len = len(strip_ansi(text))
+    vis_len = vis_width(text)
     if vis_len > width:
-        plain = strip_ansi(text)
-        return plain[:width]
+        return strip_ansi(text)[:width]
     return text + (" " * (width - vis_len))
 
 def pad_center(text, width):
-    vis_len = len(strip_ansi(text))
+    vis_len = vis_width(text)
     if vis_len >= width:
         return text
     left = (width - vis_len) // 2
@@ -432,10 +452,10 @@ def render_dashboard(data, phys_port, real_tty, hwinfo):
         l_lod = esc_lod.get(r, "   ")
 
         col_esq = pad_right(info_esq[r], W_ESQ)
-        col_bat = f" {b_chg} {YELLOW}{l_chg}{RESET}  {b_vbt} {YELLOW}{l_vbt}{RESET} "
-        col_vin = f"  {b_vin} {YELLOW}{l_vin}{RESET}  "
-        col_vou = f"  {b_vou} {YELLOW}{l_vou}{RESET}  "
-        col_lod = f"  {b_lod} {YELLOW}{l_lod}{RESET}  "
+        col_bat = f" {b_chg} {YELLOW}{l_chg}{RESET}  {b_vbt} {YELLOW}{l_vbt}{RESET}"      # 20
+        col_vin = f" {b_vin} {YELLOW}{l_vin}{RESET}  "      # 11
+        col_vou = f" {b_vou} {YELLOW}{l_vou}{RESET}  "      # 11
+        col_lod = f" {b_lod} {YELLOW}{l_lod}{RESET}  "      # 11
 
         print(
             f"{GREEN}|{RESET}{col_esq}"
@@ -461,48 +481,231 @@ def render_dashboard(data, phys_port, real_tty, hwinfo):
     )
     print(border)
 
-def render_usb_diagram(active_port):
-    W_TOTAL = 93
+# ------------------------------------------------------------------------------
+# Raspberry Pi system information
+# ------------------------------------------------------------------------------
+FOOTER_TEXT = "Press Ctrl+C to exit | Hotplug USB Serial NHS NO Drive"
 
-    def fmt(port_id, text):
-        if active_port == port_id:
-            return f"{GREEN}{text}{RESET}"
-        return text
+def read_file(path, default=None):
+    try:
+        with open(path, "r") as f:
+            return f.read().strip()
+    except Exception:
+        return default
+
+BOARD_FALLBACK = "RASPBERRY PI 3 MODEL B+"
+
+def get_board_model():
+    """Detects the running board: device tree (ARM), then DMI (x86), then fallback."""
+    for path in ("/proc/device-tree/model", "/sys/firmware/devicetree/base/model"):
+        raw = read_file(path)
+        if raw:
+            raw = raw.replace("\x00", "").strip()
+            if raw:
+                return raw.upper()
+    vendor = read_file("/sys/class/dmi/id/sys_vendor", "")
+    product = read_file("/sys/class/dmi/id/product_name", "")
+    dmi = f"{vendor} {product}".strip()
+    if dmi:
+        return dmi.upper()
+    return BOARD_FALLBACK
+
+def get_cpu_temp():
+    """SoC temperature in Celsius (None if unavailable)."""
+    raw = read_file("/sys/class/thermal/thermal_zone0/temp")
+    try:
+        return int(raw) / 1000.0
+    except (TypeError, ValueError):
+        return None
+
+def get_ram_info():
+    """Returns (used_mb, total_mb, used_pct) or None."""
+    try:
+        info = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                key, val = line.split(":", 1)
+                info[key] = int(val.split()[0])
+        total = info["MemTotal"] / 1024.0
+        avail = info.get("MemAvailable", info.get("MemFree", 0)) / 1024.0
+        used = total - avail
+        return used, total, (used * 100.0 / total) if total > 0 else 0.0
+    except Exception:
+        return None
+
+_cpu_prev = None
+
+def get_cpu_load():
+    """Overall CPU load (%) since the previous call (0.0 on the first call)."""
+    global _cpu_prev
+    try:
+        with open("/proc/stat") as f:
+            parts = [int(x) for x in f.readline().split()[1:]]
+        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+        total = sum(parts[:8])
+    except Exception:
+        return 0.0
+    prev, _cpu_prev = _cpu_prev, (idle, total)
+    if prev is None:
+        return 0.0
+    d_total = total - prev[1]
+    d_idle = idle - prev[0]
+    if d_total <= 0:
+        return 0.0
+    return max(0.0, min(100.0, (d_total - d_idle) * 100.0 / d_total))
+
+def estimate_pi_current_ma(cpu_load):
+    """Estimated Pi supply current (mA), linear between idle and full CPU load."""
+    return PI_IDLE_MA + (PI_FULL_MA - PI_IDLE_MA) * cpu_load / 100.0
+
+def get_iface_ip(iface):
+    """IPv4 address of an interface without external commands (Linux SIOCGIFADDR)."""
+    try:
+        import fcntl
+        import struct
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            packed = fcntl.ioctl(s.fileno(), 0x8915,
+                                 struct.pack("256s", iface[:15].encode()))
+            return socket.inet_ntoa(packed[20:24])
+        finally:
+            s.close()
+    except Exception:
+        return None
+
+def find_eth_iface():
+    """First wired interface (eth*/en*), preferring one with link; falls back to ETH_IFACE."""
+    try:
+        names = sorted(n for n in os.listdir("/sys/class/net")
+                       if n.startswith(("eth", "en")) and os.path.isdir(f"/sys/class/net/{n}/device"))
+    except Exception:
+        names = []
+    for n in names:
+        if read_file(f"/sys/class/net/{n}/carrier", "0") == "1":
+            return n
+    return names[0] if names else ETH_IFACE
+
+def get_eth_info(iface=None):
+    iface = iface or find_eth_iface()
+    info = {"online": False, "ip": "--", "speed": "-- Mbps", "iface": iface}
+    base = f"/sys/class/net/{iface}"
+    if not os.path.isdir(base):
+        return info
+    state = read_file(f"{base}/operstate", "down")
+    carrier = read_file(f"{base}/carrier", "0")
+    info["online"] = (carrier == "1" and state in ("up", "unknown"))
+    ip = get_iface_ip(iface)
+    if ip:
+        info["ip"] = ip
+    if info["online"]:
+        try:
+            spd = int(read_file(f"{base}/speed", "-1"))
+        except ValueError:
+            spd = -1
+        if spd >= 1000:
+            info["speed"] = f"{spd / 1000:g} Gbps"
+        elif spd > 0:
+            info["speed"] = f"{spd} Mbps"
+    return info
+
+PI_MODEL = get_board_model()
+
+# ------------------------------------------------------------------------------
+# Raspberry Pi panel rendering
+# ------------------------------------------------------------------------------
+BOX_W = 19  # outer width of every box (LAN and USB)
+
+def _box_edge(color=GREEN):
+    return f"{color}+{'-' * (BOX_W - 2)}+{RESET}"
+
+def _box_line(text, color=GREEN):
+    return f"{color}|{RESET}{pad_center(text, BOX_W - 2)}{color}|{RESET}"
+
+def usb_box(active_port, port_id, label):
+    """USB box with BLUE borders. The port holding the UPS shows 'Connected' (green);
+    the others show 'Disconnected' (orange). `label` is kept for the Upper/Lower position."""
+    if active_port == port_id:
+        color, text = GREEN, "Connected"
+    else:
+        color, text = ORANGE, "Disconnected"
+    return [
+        _box_edge(BLUE),
+        _box_line(f"{color}{text}{RESET}", BLUE),
+        _box_line(f"{color}{port_id}{RESET}", BLUE),
+        _box_edge(BLUE),
+    ]
+
+def lan_box(eth):
+    """Borders BLUE with link / RED without. Status: [ONLINE] green, [OFFLINE] red. IP bright white."""
+    online = eth["online"]
+    c = BLUE if online else RED
+    status = f"{GREEN}[ONLINE]{RESET}" if online else f"{RED}[OFFLINE]{RESET}"
+    ip = f"{BWHITE}{eth['ip']}{RESET}" if online else f"{RED}--{RESET}"
+    speed = f"{WHITE}{eth['speed']}{RESET}" if online else f"{RED}--{RESET}"
+    return [
+        _box_edge(c),
+        _box_line(f"{c}LAN Ethernet{RESET}", c),
+        _box_line(f"{c}(1-1.1.1){RESET}", c),
+        _box_line(status, c),
+        _box_line(ip, c),
+        _box_line(speed, c),
+        _box_line(f"{CYAN}{eth['iface']}{RESET}", c),
+        _box_edge(c),
+    ]
+
+def pi_status_lines(temp, ram, current_ma):
+    """Right-hand block: CPU temperature, RAM usage and estimated power (8 rows)."""
+    if temp is None:
+        t_txt, t_col = "--.-°C", CYAN
+    else:
+        t_txt = f"{temp:.1f}°C"
+        t_col = RED if temp >= 80 else YELLOW if temp >= 70 else CYAN
+
+    if ram:
+        used, total, pct = ram
+        filled = max(0, min(6, round(pct / 100.0 * 6)))
+        ram_bar = "[" + "|" * filled + "." * (6 - filled) + "]"
+        ram_txt = f"RAM {pct:.0f}%"
+        mem_txt = f"{used:.0f}/{total:.0f}MB"
+    else:
+        ram_bar, ram_txt, mem_txt = "[......]", "RAM --%", "--/--MB"
+
+    pwr_txt = f"{current_ma / 1000.0:.2f}A ({current_ma:.0f}mA)"
+
+    return [
+        f"{CYAN}.-[CPU]-.{RESET}  {t_col}{t_txt}{RESET}",
+        f"{CYAN}|  [o]  |{RESET}  SoC Temp",
+        f"{CYAN}'-------'{RESET}",
+        f"{GREEN}{ram_bar}{RESET}  {ram_txt}",
+        f"{GREEN}========={RESET}  {mem_txt}",
+        "",
+        f"{YELLOW}⚡ Pwr: {pwr_txt}{RESET}",
+        "",
+    ]
+
+def render_pi_panel(active_port):
+    W_TOTAL = 93
 
     def row_box(content):
         return f"{GREEN}|{RESET}{pad_right(content, W_TOTAL)}{GREEN}|{RESET}"
 
-    p112_top = fmt("1-1.1.2", "+-----------------+")
-    p112_l1  = fmt("1-1.1.2", "|   Upper USB     |")
-    p112_l2  = fmt("1-1.1.2", "|    1-1.1.2      |")
-    p112_bot = fmt("1-1.1.2", "+-----------------+")
+    eth = get_eth_info()
+    temp = get_cpu_temp()
+    ram = get_ram_info()
+    current_ma = estimate_pi_current_ma(get_cpu_load())
 
-    p13_top  = fmt("1-1.3",   "+-----------------+")
-    p13_l1   = fmt("1-1.3",   "|   Upper USB     |")
-    p13_l2   = fmt("1-1.3",   "|     1-1.3       |")
-    p13_bot  = fmt("1-1.3",   "+-----------------+")
+    lan   = lan_box(eth)
+    col_a = usb_box(active_port, "1-1.1.2", "Upper USB") + usb_box(active_port, "1-1.1.3", "Lower USB")
+    col_b = usb_box(active_port, "1-1.3",   "Upper USB") + usb_box(active_port, "1-1.2",   "Lower USB")
+    right = pi_status_lines(temp, ram, current_ma)
 
-    p113_top = fmt("1-1.1.3", "+-----------------+")
-    p113_l1  = fmt("1-1.1.3", "|   Lower USB     |")
-    p113_l2  = fmt("1-1.1.3", "|    1-1.1.3      |")
-    p113_bot = fmt("1-1.1.3", "+-----------------+")
-
-    p12_top  = fmt("1-1.2",   "+-----------------+")
-    p12_l1   = fmt("1-1.2",   "|   Lower USB     |")
-    p12_l2   = fmt("1-1.2",   "|     1-1.2       |")
-    p12_bot  = fmt("1-1.2",   "+-----------------+")
-
-    print(f"{GREEN}|{RESET}{pad_center('RASPBERRY PI 3 MODEL B+', W_TOTAL)}{GREEN}|{RESET}")
+    print(f"{GREEN}|{RESET}{pad_center(f'{ORANGE}{PI_MODEL}{RESET}', W_TOTAL)}{GREEN}|{RESET}")
     print(row_box(""))
-    print(row_box(f"   +---------------+   {p112_top}   {p13_top}"))
-    print(row_box(f"   | LAN Ethernet  |   {p112_l1}   {p13_l1}"))
-    print(row_box(f"   |   (1-1.1.1)   |   {p112_l2}   {p13_l2}"))
-    print(row_box(f"   +---------------+   {p112_bot}   {p13_bot}"))
-    print(row_box(f"                       {p113_top}   {p12_top}"))
-    print(row_box(f"                       {p113_l1}   {p12_l1}"))
-    print(row_box(f"                       {p113_l2}   {p12_l2}"))
-    print(row_box(f"                       {p113_bot}   {p12_bot}"))
+    for i in range(8):
+        print(row_box(f"  {lan[i]}  {col_a[i]}  {col_b[i]}    {right[i]}"))
+    print(row_box(""))
     print(f"{GREEN}+{'=' * W_TOTAL}+{RESET}")
+
 
 def find_available_port():
     for p in PORTS_TO_TRY:
@@ -631,8 +834,9 @@ try:
             if not port:
                 clear_screen()
                 render_dashboard(None, "None", "N/A", hwinfo_cache)
-                render_usb_diagram(None)
-                print("  Waiting for USB connection... Press Ctrl+C to exit.")
+                render_pi_panel(None)
+                print("Waiting for USB connection...")
+                print(FOOTER_TEXT)
                 time.sleep(0.5)
                 continue
 
@@ -693,8 +897,8 @@ try:
 
             clear_screen()
             render_dashboard(dashboard_data, phys_port, real_tty, hwinfo_cache)
-            render_usb_diagram(phys_port)
-            print("  Press Ctrl+C to exit.")
+            render_pi_panel(phys_port)
+            print(FOOTER_TEXT)
             time.sleep(1.0)
 
         except Exception:
