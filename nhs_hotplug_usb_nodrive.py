@@ -3,7 +3,7 @@
 """
 ================================================================================
 File:        nhs_hotplug_usb_nodrive.py
-Version:     1.1.0
+Version:     1.2.0
 Author:      Ezaul Zillmer
 Contact:     ezaulzillmer@gmail.com
 Repository:  https://github.com/ezaul/nhs-usb-serial-nodrive
@@ -27,6 +27,8 @@ Description:
         diagram for Raspberry Pi 3 Model B+.
       - Raspberry Pi system panel: board model/revision, LAN status (IP, link
         speed), SoC temperature, RAM usage and estimated power draw.
+      - USB port layout selected automatically by board model (Pi 3B+, 3B/2B,
+        4B/400, Zero) with a generic fallback that shows the real USB path.
 
 Credits & Protocol Reference:
     Protocol reverse-engineering, model table, and electrical formulas adapted
@@ -621,9 +623,9 @@ def _box_edge(color=GREEN):
 def _box_line(text, color=GREEN):
     return f"{color}|{RESET}{pad_center(text, BOX_W - 2)}{color}|{RESET}"
 
-def usb_box(active_port, port_id, label):
+def usb_box(active_port, port_id):
     """USB box with BLUE borders. The port holding the UPS shows 'Connected' (green);
-    the others show 'Disconnected' (orange). `label` is kept for the Upper/Lower position."""
+    the others show 'Disconnected' (orange)."""
     if active_port == port_id:
         color, text = GREEN, "Connected"
     else:
@@ -635,7 +637,7 @@ def usb_box(active_port, port_id, label):
         _box_edge(BLUE),
     ]
 
-def lan_box(eth):
+def lan_box(eth, usb_path="(1-1.1.1)"):
     """Borders BLUE with link / RED without. Status: [ONLINE] green, [OFFLINE] red. IP bright white."""
     online = eth["online"]
     c = BLUE if online else RED
@@ -645,13 +647,79 @@ def lan_box(eth):
     return [
         _box_edge(c),
         _box_line(f"{c}LAN Ethernet{RESET}", c),
-        _box_line(f"{c}(1-1.1.1){RESET}", c),
+        _box_line(f"{c}{usb_path}{RESET}", c),
         _box_line(status, c),
         _box_line(ip, c),
         _box_line(speed, c),
         _box_line(f"{CYAN}{eth['iface']}{RESET}", c),
         _box_edge(c),
     ]
+
+# ------------------------------------------------------------------------------
+# USB layout profiles per board model
+# ------------------------------------------------------------------------------
+# cols     : up to 2 columns, each with up to 2 ports (kernel USB path, top -> bottom).
+# lan      : text shown under "LAN Ethernet" (None = board has no wired LAN box).
+# lan_side : "left" (default) or "right" - where the LAN box is drawn, as on the real board.
+# verified : True only when the physical order was confirmed on real hardware.
+# Edit the paths below to match your board; the generic view shows the real path.
+USB_PROFILES = {
+    "pi3bplus": {"verified": True,  "lan": "(1-1.1.1)",  "cols": [["1-1.1.2", "1-1.1.3"], ["1-1.3", "1-1.2"]]},
+    "pi3b":     {"verified": True,  "lan": "(1-1.1)",    "cols": [["1-1.2", "1-1.3"], ["1-1.4", "1-1.5"]]},
+    "pi4":      {"verified": True,  "lan": "(on-board)", "lan_side": "right", "cols": [["1-1.3", "1-1.4"], ["1-1.1", "1-1.2"]]},
+    "zero":     {"verified": False, "lan": None,         "cols": [["1-1"]]},
+    "generic":  {"verified": False, "lan": "(on-board)", "cols": []},
+}
+
+# First match wins (order matters: "B PLUS" before plain "B").
+USB_PROFILE_RULES = [
+    (r"RASPBERRY PI 3 MODEL B PLUS", "pi3bplus"),
+    (r"RASPBERRY PI [23] MODEL B",   "pi3b"),
+    (r"RASPBERRY PI (4 MODEL B|400)", "pi4"),
+    (r"RASPBERRY PI ZERO",           "zero"),
+]
+
+def select_usb_profile(model):
+    for pattern, key in USB_PROFILE_RULES:
+        if re.search(pattern, model):
+            return key, USB_PROFILES[key]
+    return "generic", USB_PROFILES["generic"]
+
+PI_PROFILE_KEY, PI_PROFILE = select_usb_profile(PI_MODEL)
+
+def _blank_box():
+    return [" " * BOX_W] * 8
+
+def _center_rows(lines):
+    top = (8 - len(lines)) // 2
+    return [" " * BOX_W] * top + lines + [" " * BOX_W] * (8 - len(lines) - top)
+
+def build_usb_layout(active_port):
+    """Returns (lan_text, [col_a_lines, col_b_lines], hint) for the current board."""
+    key, profile = PI_PROFILE_KEY, PI_PROFILE
+    known = [pid for col in profile["cols"] for pid in col]
+    hint = ""
+
+    if not profile["cols"]:
+        hint = "Generic USB view (no layout profile for this board)"
+        cols = [[active_port or "--"]]
+    elif active_port and active_port not in known:
+        hint = f"UPS port {active_port} is not in this board's profile - showing detected path"
+        cols = [[active_port]]
+    else:
+        cols = profile["cols"]
+        if not profile["verified"]:
+            hint = "USB port order not verified for this board - check the port IDs"
+
+    boxes = []
+    for col in cols[:2]:
+        lines = []
+        for pid in col[:2]:
+            lines += usb_box(active_port, pid)
+        boxes.append(_center_rows(lines))
+    while len(boxes) < 2:
+        boxes.append(_blank_box())
+    return profile["lan"], boxes, hint, profile.get("lan_side", "left")
 
 def pi_status_lines(temp, ram, current_ma):
     """Right-hand block: CPU temperature, RAM usage and estimated power (8 rows)."""
@@ -694,15 +762,15 @@ def render_pi_panel(active_port):
     ram = get_ram_info()
     current_ma = estimate_pi_current_ma(get_cpu_load())
 
-    lan   = lan_box(eth)
-    col_a = usb_box(active_port, "1-1.1.2", "Upper USB") + usb_box(active_port, "1-1.1.3", "Lower USB")
-    col_b = usb_box(active_port, "1-1.3",   "Upper USB") + usb_box(active_port, "1-1.2",   "Lower USB")
+    lan_text, (col_a, col_b), hint, lan_side = build_usb_layout(active_port)
+    lan   = lan_box(eth, lan_text) if lan_text else _blank_box()
+    c0, c1, c2 = (col_a, col_b, lan) if lan_side == "right" else (lan, col_a, col_b)
     right = pi_status_lines(temp, ram, current_ma)
 
     print(f"{GREEN}|{RESET}{pad_center(f'{ORANGE}{PI_MODEL}{RESET}', W_TOTAL)}{GREEN}|{RESET}")
-    print(row_box(""))
+    print(row_box(pad_center(f"{GRAY}{hint}{RESET}", W_TOTAL) if hint else ""))
     for i in range(8):
-        print(row_box(f"  {lan[i]}  {col_a[i]}  {col_b[i]}    {right[i]}"))
+        print(row_box(f"  {c0[i]}  {c1[i]}  {c2[i]}    {right[i]}"))
     print(row_box(""))
     print(f"{GREEN}+{'=' * W_TOTAL}+{RESET}")
 

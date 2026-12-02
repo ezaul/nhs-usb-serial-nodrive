@@ -24,7 +24,7 @@ Shown below the UPS dashboard:
 - **Wired network detection:** the first wired interface (`eth*` / `en*`, preferring the one with link) is detected automatically and shown inside the **LAN Ethernet** box (`1-1.1.1`):
   - **Link up:** blue box, `[ONLINE]` in green, **IPv4 address** in bright white and the **link speed** (`100 Mbps`, `1 Gbps`...) read from `/sys/class/net/<iface>/speed`.
   - **No link / cable unplugged:** the whole box turns **red** with `[OFFLINE]`.
-- **Physical USB port diagram:** blue port boxes showing where the UPS is plugged in. The port holding the UPS shows **`Connected`** in green; the other ports show **`Disconnected`** in orange.
+- **Physical USB port diagram, selected by board model:** blue port boxes showing where the UPS is plugged in. The port holding the UPS shows **`Connected`** in green; the other ports show **`Disconnected`** in orange. The layout is chosen automatically from the detected board (see [USB layout profiles](#usb-layout-profiles)).
 - **SoC temperature:** read from the thermal zone (cyan, yellow from 70 °C, red from 80 °C).
 - **RAM usage:** percentage bar plus used/total in MB.
 - **Estimated power draw:** Raspberry Pi supply current (see note below).
@@ -49,6 +49,24 @@ The monitor highlights, in green, the Raspberry Pi USB port where the UPS is plu
 | UPS disconnected |
 |:---:|
 | ![OFF](image/nhs_tela_test-OFF.png) |
+
+---
+
+## Tested boards
+
+The USB layout is selected automatically for each board model. Screenshots of the monitor running on real hardware:
+
+**Raspberry Pi 3 Model B**
+
+![Raspberry Pi 3 Model B](image/nhs_hotplug_usb_nodrive-BAT-ON-RP3B.png)
+
+**Raspberry Pi 3 Model B+**
+
+![Raspberry Pi 3 Model B+](image/nhs_hotplug_usb_nodrive-BAT-ON-RP3B%2B.png)
+
+**Raspberry Pi 4 Model B**
+
+![Raspberry Pi 4 Model B](image/nhs_hotplug_usb_nodrive-BAT-ON-RP4.png)
 
 ---
 
@@ -164,14 +182,41 @@ Constants at the top of `nhs_hotplug_usb_nodrive.py`:
 
 ---
 
+## USB layout profiles
+
+The port diagram is picked from `USB_PROFILES` according to the detected board model:
+
+| Board | Profile | Ports (kernel USB path) | Status |
+|---|---|---|---|
+| Raspberry Pi 3 Model B+ | `pi3bplus` | `1-1.1.2`, `1-1.1.3`, `1-1.3`, `1-1.2` (LAN on `1-1.1.1`) | **Verified** on real hardware |
+| Raspberry Pi 3 Model B | `pi3b` | `1-1.2` to `1-1.5` (LAN on `1-1.1`) | **Verified** on real hardware (Pi 3 Model B Rev 1.2) |
+| Raspberry Pi 4 Model B / 400 | `pi4` | `1-1.3`, `1-1.4` (first column), `1-1.1`, `1-1.2` (second column); LAN box on the right | **Verified** on real hardware (Pi 4 Model B Rev 1.1) |
+| Raspberry Pi Zero / Zero W / Zero 2 W | `zero` | `1-1` (single OTG port, no LAN box) | Not verified |
+| Any other board (Pi 5, x86...) | `generic` | Shows the **real detected path** | Always correct |
+
+How it behaves:
+
+- When a profile is **not verified**, a gray hint under the board name warns that the physical order may be different.
+- If the UPS is on a path that is **not listed** in the profile (for example behind an external hub), the diagram falls back to a single box showing the real path, so it never highlights the wrong port.
+- To fix a profile, plug the UPS into each physical port, note the path shown in the `generic` view (or the `Connected` box), and edit the lists in `USB_PROFILES` at the top of the script. Pull requests with verified layouts for other boards are welcome.
+
+---
+
 ## Limitations
 
-- The USB port diagram and its port paths (`1-1.1.2`, `1-1.1.3`, `1-1.3`, `1-1.2`, LAN on `1-1.1.1`) match the **Raspberry Pi 3 Model B+**. On other boards the board name is detected correctly, but the diagram still uses the Pi 3 B+ layout.
+- Only the **Pi 3 Model B+**, **Pi 3 Model B** and **Pi 4 Model B** layouts have been verified on real hardware. For the other boards, the board name is detected correctly but the physical position of each port in the diagram may need adjusting (see above).
 - The `Pwr` value is an estimate, not a measurement.
 
 ---
 
 ## Changelog
+
+### 1.2.0 — 2026-12-02
+- Pi 4 Model B layout verified on real hardware (Rev 1.1): LAN box on the right, new port order. Profiles accept `lan_side` (`left` / `right`).
+- Pi 3 Model B layout verified on real hardware (Rev 1.2).
+- USB port layout is now selected automatically by board model (`USB_PROFILES`): Pi 3B+, Pi 3B/2B, Pi 4B/400 and Pi Zero, with a generic fallback that shows the real USB path.
+- Unverified layouts show a gray hint; ports not listed in a profile fall back to the detected path.
+- The LAN box is hidden on boards without a wired interface (Pi Zero).
 
 ### 1.1.0 — 2026-12-02
 - Added the Raspberry Pi system panel: board model, LAN status/IP/speed, SoC temperature, RAM usage and estimated power draw.
