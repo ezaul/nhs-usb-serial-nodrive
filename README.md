@@ -46,9 +46,9 @@ The monitor highlights, in green, the Raspberry Pi USB port where the UPS is plu
 |:---:|:---:|
 | ![USB3](image/nhs_tela_test-USB3-ON.png) | ![USB4](image/nhs_tela_test-USB4-ON.png) |
 
-| UPS disconnected |
-|:---:|
-| ![OFF](image/nhs_tela_test-OFF.png) |
+| UPS disconnected | UPS on battery (Bateria ON) |
+|:---:|:---:|
+| ![OFF](image/nhs_tela_test-OFF.png) | ![UPS Bateria ON](image/nhs_tela_test-Bateria-ON.png) |
 
 ---
 
